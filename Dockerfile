@@ -44,7 +44,9 @@ COPY --from=frontend-builder /app/frontend/.next/static /app/frontend/.next/stat
 COPY --from=frontend-builder /app/frontend/public /app/frontend/public
 
 COPY scripts/container-entrypoint.sh /app/scripts/container-entrypoint.sh
-RUN chmod +x /app/scripts/container-entrypoint.sh
+# Strip CRLF in case the script was checked out on Windows (otherwise: env: 'bash\r': No such file or directory)
+RUN sed -i 's/\r$//' /app/scripts/container-entrypoint.sh \
+ && chmod +x /app/scripts/container-entrypoint.sh
 
 ARG NEXT_PUBLIC_SUPABASE_URL
 ARG NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY

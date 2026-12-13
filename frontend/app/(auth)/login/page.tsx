@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Check, Eye, EyeOff, ImagePlus, KeyRound, Palette } from 'lucide-react'
 import { isClerkAPIResponseError } from '@clerk/nextjs/errors'
-import { useSignIn } from '@clerk/nextjs'
+import { useSignIn } from '@clerk/nextjs/legacy'
 import { AuthShell } from '@/components/auth/auth-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -21,6 +21,10 @@ import {
 } from '@/components/ui/card'
 
 type LoginMethod = 'password' | 'link'
+type SecondFactorStrategy = 'email_code' | 'phone_code' | 'totp'
+
+// Preferred order when Clerk offers several verification methods.
+const SECOND_FACTOR_ORDER: SecondFactorStrategy[] = ['email_code', 'phone_code', 'totp']
 
 function clerkMessage(err: unknown): string {
   if (isClerkAPIResponseError(err) && err.errors[0]?.longMessage) {
@@ -39,6 +43,8 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [checkingInbox, setCheckingInbox] = useState(false)
+  const [secondFactor, setSecondFactor] = useState<SecondFactorStrategy | null>(null)
+  const [code, setCode] = useState('')
   const cancelFlowRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
@@ -65,12 +71,67 @@ export default function LoginPage() {
         router.refresh()
         return
       }
-      setError('Unable to complete sign-in. Please try again.')
+      // Core 3 can require a verification code after the password: either MFA
+      // (needs_second_factor) or a new-device check (needs_client_trust).
+      if (result.status === 'needs_client_trust' || result.status === 'needs_second_factor') {
+        const strategy = SECOND_FACTOR_ORDER.find((s) =>
+          result.supportedSecondFactors?.some((f) => f.strategy === s),
+        )
+        if (!strategy) {
+          setError('This account needs a verification method that is not supported here yet.')
+          return
+        }
+        if (strategy !== 'totp') await signIn.prepareSecondFactor({ strategy })
+        setCode('')
+        setSecondFactor(strategy)
+        return
+      }
+      console.warn('Unhandled sign-in status:', result.status)
+      setError(`Unable to complete sign-in (status: ${result.status}). Please try again.`)
     } catch (err) {
       setError(clerkMessage(err))
     } finally {
       setLoading(false)
     }
+  }
+
+  async function handleVerifyCode(e: React.FormEvent) {
+    e.preventDefault()
+    setError(null)
+    if (!isLoaded || !signIn || !setActive || !secondFactor) return
+    setLoading(true)
+
+    try {
+      const result = await signIn.attemptSecondFactor({ strategy: secondFactor, code: code.trim() })
+      if (result.status === 'complete' && result.createdSessionId) {
+        await setActive({ session: result.createdSessionId })
+        router.push('/brands')
+        router.refresh()
+        return
+      }
+      console.warn('Unhandled sign-in status after code:', result.status)
+      setError(`Unable to complete sign-in (status: ${result.status}). Please try again.`)
+    } catch (err) {
+      setError(clerkMessage(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function handleResendCode() {
+    setError(null)
+    if (!signIn || !secondFactor || secondFactor === 'totp') return
+    try {
+      await signIn.prepareSecondFactor({ strategy: secondFactor })
+    } catch (err) {
+      setError(clerkMessage(err))
+    }
+  }
+
+  function backToLogin() {
+    setSecondFactor(null)
+    setCode('')
+    setError(null)
   }
 
   async function handleMagicLink(e: React.FormEvent) {
@@ -144,7 +205,60 @@ export default function LoginPage() {
         { icon: KeyRound, label: 'Bring your own OpenAI or Gemini key' },
       ]}
     >
-      {checkingInbox ? (
+      {secondFactor ? (
+        <Card className="shadow-sm">
+          <CardHeader>
+            <CardTitle className="text-[22px] font-semibold tracking-tight">Verify it&apos;s you</CardTitle>
+            <CardDescription>
+              {secondFactor === 'email_code' && (
+                <>
+                  We emailed a verification code to{' '}
+                  <strong className="text-foreground">{email}</strong>.
+                </>
+              )}
+              {secondFactor === 'phone_code' && 'We texted a verification code to your phone.'}
+              {secondFactor === 'totp' && 'Enter the code from your authenticator app.'}
+            </CardDescription>
+          </CardHeader>
+          <form onSubmit={handleVerifyCode}>
+            <CardContent className="space-y-4">
+              {error && (
+                <div className="rounded-md bg-[color-mix(in_srgb,hsl(var(--destructive))_8%,white)] p-3 text-[13px] text-destructive">
+                  {error}
+                </div>
+              )}
+              <div className="space-y-2">
+                <Label htmlFor="code">Verification code</Label>
+                <Input
+                  id="code"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder="123456"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  required
+                  autoFocus
+                />
+              </div>
+            </CardContent>
+            <CardFooter className="flex flex-col gap-3">
+              <Button type="submit" size="lg" className="w-full" disabled={loading || !code.trim()}>
+                {loading ? 'Verifying…' : 'Verify'}
+              </Button>
+              <div className="flex w-full justify-between text-[12px] text-muted-foreground">
+                <button type="button" onClick={backToLogin} className="underline underline-offset-[2px]">
+                  Back
+                </button>
+                {secondFactor !== 'totp' && (
+                  <button type="button" onClick={handleResendCode} className="underline underline-offset-[2px]">
+                    Resend code
+                  </button>
+                )}
+              </div>
+            </CardFooter>
+          </form>
+        </Card>
+      ) : checkingInbox ? (
         <Card className="shadow-sm">
           <CardHeader className="items-center text-center">
             <span className="mb-2 inline-flex h-[46px] w-[46px] items-center justify-center rounded-full bg-[color-mix(in_srgb,hsl(var(--success))_14%,white)] text-success">
